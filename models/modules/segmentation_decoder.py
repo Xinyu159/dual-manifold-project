@@ -1,6 +1,9 @@
 """
-分割解码器模块 - 边缘引导增强版 (Edge-Guided)
-修正：解决多尺度推理时的维度不匹配问题
+分割解码器模块 - 锐化增强版 (Sharpening & Edge-Guided)
+针对 VisA Candle 等细微划痕优化：
+1. 移除高斯平滑 (Sigma=0)，保持像素级锐度。
+2. 引入非线性锐化 (Power Scaling)，压制背景噪声。
+3. 增强边缘引导权重，强制高亮划痕区域。
 """
 
 import torch
@@ -15,17 +18,10 @@ class SegmentationDecoder(nn.Module):
         self.image_size = image_size
         self.device = device
 
-        # 1. 高斯平滑 (Sigma=1 保留细节)
-        self.sigma = 1
-        if self.sigma > 0:
-            kernel_size = 2 * int(4.0 * self.sigma + 0.5) + 1
-            self.smoothing = nn.Conv2d(
-                1, 1, kernel_size=kernel_size, padding=kernel_size//2, bias=False)
-            self.smoothing.weight.data = self._get_gaussian_kernel(
-                kernel_size, self.sigma)
-            self.smoothing.weight.requires_grad = False
-        else:
-            self.smoothing = None
+        # 1. 移除高斯平滑
+        # 对于追求高 AP 的细微划痕，任何平滑都是一种破坏
+        self.sigma = 0
+        self.smoothing = None  # 彻底关闭平滑
 
         # 2. Sobel 边缘提取算子
         self.sobel_x = nn.Conv2d(1, 1, kernel_size=3, padding=1, bias=False)
@@ -43,13 +39,6 @@ class SegmentationDecoder(nn.Module):
 
         self.to(device)
 
-    def _get_gaussian_kernel(self, kernel_size, sigma):
-        coords = torch.arange(kernel_size).float() - (kernel_size - 1) / 2
-        grid = coords.reshape(-1, 1) ** 2 + coords.reshape(1, -1) ** 2
-        kernel = torch.exp(-grid / (2 * sigma ** 2))
-        kernel = kernel / kernel.sum()
-        return kernel.view(1, 1, kernel_size, kernel_size)
-
     def extract_edges(self, images):
         """从原图中提取边缘强度"""
         if images.shape[1] == 3:
@@ -60,14 +49,17 @@ class SegmentationDecoder(nn.Module):
         grad_x = self.sobel_x(gray)
         grad_y = self.sobel_y(gray)
         magnitude = torch.sqrt(grad_x**2 + grad_y**2 + 1e-8)
-        magnitude = torch.sigmoid(magnitude * 4.0)
+
+        # 增强边缘对比度
+        # 使用 sigmoid 将弱边缘也拉起来
+        magnitude = torch.sigmoid(magnitude * 10.0)
         return magnitude
 
     def forward(self, patch_scores, original_images=None):
         """
         Args:
             patch_scores: [B, H_patch, W_patch]
-            original_images: [B, 3, H, W] (尺寸可能随 scale 变化)
+            original_images: [B, 3, H, W]
         """
         # 1. 维度调整
         if len(patch_scores.shape) == 2:
@@ -75,33 +67,44 @@ class SegmentationDecoder(nn.Module):
             patch_scores = patch_scores.view(patch_scores.shape[0], h, w)
         x = patch_scores.unsqueeze(1)
 
-        # 2. 上采样插值 (固定到 image_size, 如 336)
+        # 2. 上采样 (双线性插值)
+        # 注意：这里我们不平滑，保持插值后的原始状态
         x = F.interpolate(x, size=(self.image_size, self.image_size),
                           mode='bilinear', align_corners=False)
 
-        # 3. 高斯平滑
-        if self.smoothing is not None:
-            x = self.smoothing(x)
-
-        # 4. 边缘引导细化
+        # 3. 边缘引导细化 (Edge-Guided Refinement) - 强力版
         if original_images is not None:
             if original_images.device != x.device:
                 original_images = original_images.to(x.device)
 
             edges = self.extract_edges(original_images)
 
-            # === [关键修复] ===
-            # 如果原图是大尺度的(如504)，edges也是504
-            # 必须将其下采样回 x 的尺寸(336)，才能相乘
+            # 处理多尺度导致的尺寸不匹配
             if edges.shape[-2:] != x.shape[-2:]:
                 edges = F.interpolate(edges, size=x.shape[-2:],
                                       mode='bilinear', align_corners=False)
 
-            x = x * (0.7 + 0.3 * edges)
+            # === [核心修改] 强力边缘融合 ===
+            # 逻辑：
+            # 1. (1 + 3 * edges): 边缘处的权重是背景的 4 倍！这会极大地拉高划痕处的分数。
+            # 2. x ** 2: 非线性锐化。假设 x 在 0-1 之间，
+            #    0.8^2 = 0.64 (保留), 0.2^2 = 0.04 (抑制)。
+            #    这能有效去除背景里那些淡淡的噪声光斑。
+
+            # 先归一化到 0-1 以便进行幂运算
+            min_v = x.min()
+            max_v = x.max()
+            if max_v > min_v:
+                x_norm = (x - min_v) / (max_v - min_v + 1e-8)
+            else:
+                x_norm = x
+
+            # 非线性锐化 + 边缘加权
+            x = (x_norm ** 2) * (0.5 + 3.0 * edges)
 
         return x
 
-    # visualize_heatmap 保持不变，为了节省篇幅这里省略，保留原文件中的即可
+    # 保持原有的 visualize_heatmap 以兼容旧代码
     def visualize_heatmap(self, pixel_scores, original_image=None, save_path=None):
         import matplotlib.pyplot as plt
         import cv2
