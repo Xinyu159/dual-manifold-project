@@ -1,0 +1,36 @@
+augmentation:
+  few_shot_threshold: 10
+  rotation:
+    angles:
+    - 90
+    - 180
+    - 270
+    enabled: true
+    extra_angles: []
+  use_manifold_aug: true
+backbone:
+  feature_dim: 1024
+  name: clip
+  path: ./models/backbone/clip-vit-large-patch14-336
+  skip_first_token: true
+dataset:
+  batch_size: 1
+  class_name: capsule
+  imagesize: 336
+  name: mvtec
+  num_workers: 2
+  resize: 336
+  source: ./data/mvtec_ad
+device: cuda
+method:
+  eval_scales:
+  - 1.0
+  - 1.5
+  knn_k: 9
+  memory_bank_size: 2000
+paths:
+  features: log/bootstrap/{class_name}_features.npy
+  kb: log/bootstrap/{class_name}_kb.pkl
+  log_dir: log/logs/{class_name}
+  results_dir: log/results
+seed: 42

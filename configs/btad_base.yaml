@@ -1,0 +1,36 @@
+seed: 42
+device: cuda
+dataset:
+  name: btad
+  class_name: '01'
+  source: ./data/BTech_Dataset_transformed
+  resize: 336
+  imagesize: 336
+  batch_size: 6
+  num_workers: 2
+backbone:
+  name: clip
+  path: ./models/backbone/clip-vit-large-patch14-336
+  feature_dim: 1024
+  skip_first_token: true
+method:
+  memory_bank_size: 20000
+  knn_k: 9
+  eval_scales:
+  - 1.0
+  - 1.5
+  num_normal_samples: -1
+augmentation:
+  use_manifold_aug: true
+  few_shot_threshold: 10
+  rotation:
+    enabled: false
+    angles:
+    - 90
+    - 180
+    - 270
+paths:
+  features: log/bootstrap_btad/01_features.npy
+  kb: log/bootstrap_btad/01_kb.pkl
+  results_dir: log/results_btad
+  log_dir: log/logs_btad/01
